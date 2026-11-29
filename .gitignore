@@ -1,0 +1,6 @@
+node_modules/
+.env
+service-account.json
+tokens.json
+seen.json
+leave-requests.json
