@@ -355,6 +355,39 @@ app.get("/health", (req, res) => {
   res.json({ ok: true, mode, attendanceRecordsSeen });
 });
 
+// PWA install support (iOS "Add to Home Screen" + Android install prompt):
+// the teacher page is a plain web page, so these routes + the <link>/<meta>
+// tags in /teacher/leaves make it installable as an app icon on a phone
+// without the App Store / Play Store. Icons are embedded as base64 below
+// (small indigo checkmark PNGs) so the server stays a single file.
+const ICON_APPLE_TOUCH = "iVBORw0KGgoAAAANSUhEUgAAALQAAAC0CAIAAACyr5FlAAAEB0lEQVR4nO3dzW3bQBRF4euUkYKcZVJqtinIqSMLAYFg8tKkyHk/w/M14IHeCTVDEczbz/cPAWu+ZS8AdREHLOKARRywiAMWccAiDljEAYs4YBEHLOKARRywiAMWccAiDljEAYs4YBEHLOKARRywiAMWccAiDljEAYs4YBEHLOKARRywiAMWccAiDljEAYs4YBEHLOKARRywiAMWccAiDljEAYs4YBEHLOKARRywiAMWccAiDljEAYs46vr953vuAoijqEcZuX0QR0XPTST28cb/8VaNq+HXj7/BK+HK0Ub8JYQ4atkuILgP4ihkz+wj+yCOKvZPPawP4ijh6Lxj+uC0ku/MpIceYbhyJDt5DRh6CSGOTJeMdlwfxNHeuG8W4khzyb949hwTql+GiCNF+m/xOxFHtKvKCPgdjjhCNSpDxBGpVxkijjDtyhBx9BL8vA9xRGhxcF0ijuGaliHiGK3LLY1VxDFQx03oM+IYpXsZIo5BJihDxDHCHGWIOMpKL0PEcbm+B9cl4rjSTGWIOC7U+pbGKuK4xjSb0GfEcYEpyxBxnDdrGSKOkyYuQ8RRQc0yRBxnTHZwXSKOF01fhojjNfPd0lhFHIfNvQl9RhzH3KcM1YmjxYX6VmWoSBwV3tb7pbuVoQpxFHlbb4xGZSg9jmUNNfu4w8F1KTMO94lX6+OeZSgxjlKv6t1QZyXxcuKo9qre0WvoeNlQShwFX9U79K83LUPxcdR8Ve+4v9u3DAXH8donHt8HZTzExXHmE6+w/ziqexkKi+P8dMP6uO3BdSkijqvmGtAHZTyLiOPCD2toHx2/vIYK+lqp3web0KW4DWnlPihjVehRtmYflOFE3wSr1gdlbEi4fV6tj/OmLENZP7wV6YOD67a0n+zT+6CML2U+7JPYR5Hvo+KSHxNM6YNN6E75DxgH90EZ++XHocA+KOOQEnEopA/KOKpKHCpwftnjPmWoVBwa2QcH1xfUikNj+qCM17z9fP/IXsOKgvchbhhHuSvHQ7VJVFtPjKJxqNI86qwkWN04VGMqFdaQpXQcyp7NnctQ/TiUN6Gbl6EWcShjTpShLnEodlqU8dAmDjGzcJ3iUEgfJPhfszg0eHiU8axfHBo2Qsr4pGUcGjBIyljqGocuHSdlrGochy4aKmU4vePQ6dFSxob2cYgBDzNDHHq1D6raNkkcOj5pyvjSPHHoyLwpY4+iz5CetPEIKlnsN2ccD58SIYujZo4DJ02158C1iAMWccAiDljEAYs4YBEHLOKARRywiAMWccAiDljEAYs4YBEHLOKARRywiAMWccAiDljEAYs4YBEHLOKARRywiAMWccAiDljEAYs4YBEHLOKARRywiAMWccAiDljEAesfLSxb2XUKYPwAAAAASUVORK5CYII=";
+const ICON_192 = "iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAIAAADdvvtQAAAETElEQVR4nO3d0W0bMRBF0XHKcEHOp1Oqf12QU0c+EghG1lrv6pGcN7P3NCBCcy2RXgF8en35COBRP7IXgNoICBICgoSAICEgSAgIEgKChIAgISBICAgSAoKEgCAhIEgICBICgoSAICEgSAgIEgKChIAgISBICAgSAoKEgCAhIEgICBICgoSAICEgSAgIEgKChIAgISBICAgSAoKEgCAhIEgICBICgoSAICEgSAgIEgKChIAgISBICAgSAoKEgCAhIEgICBICKunt/Tl7Cf8QUD1/6zFpiICK+dyNQ0MEVMm2mPSGCKi8t/fnxIwIqIz9SrIaIqAajvSR0hABFXC8jPUNEZC7s00sboiArD1Ww8qGnl5fPpa9GE7RO/j18/eQlezgE6izBR9FBGRq1OxnN0RAjgZOffa3GAHZKVRPEJCbWvUEAVlJfzL6AAJyMbaeNR8/QUAtLasnCMhEua3PDQHlq1tPEFC60vUEAeWqXk8QUKKKh/YtAspR9NC+RUDlJdYTBJSiwdbnhoBW61RPENBizeoJAlqpXz1BQMv0OLRvEdAKbQ7tWwRUjFU9QUALtNz63BDQXL3rCQKaqn09QUDzXKGeIKBJuh7atwhovMaH9i0CsmZeTxDQcBfZ+twQ0EhXqycIaKAL1hMENMo16wkCGuI6h/YtAlJd6tC+ZRdQrb/mi9cTbgFZ3UOzWMV6wiogt3tovnXZjfNnLgEZ3kOzj3r+sgjo3jBsG6Kem/yAPC+h2WG4pETJAdleQnMPx67/ZAbkfAnNl6hnKy0g80toZutRT2QF5H8JzdRXb1NPpASkTCKrIeq5Z3VA+iTWN0Q9O5YGVOUGmkmv1a+eWBzQwHdwTUPNdu4zrP4KK9QQh/YjEjbRhRoapWs9kXWM92+Irc9Baf9IdG6Ieo7LfJTh2RD1nJL8MNWtIeo5K//nHD5vdJUtuZX8gGJcQz4PSXz+KmazCCg8GhrlOvWET0CR2hBbn4cZBRRJDVGPwiugWN4Q9YjsAoqFDVGPzjGgWNKQw3a7AdOAYnJDHNpH8Q0oipztr1xPmAcUcxpi6zOQe0AxuiHqGatAQANRz3A1AnKbltt6EtUIKJiZqzIBhU1DJsswUSmgMBhe+gLcFAsoUkdIPVv1AoqkQVLPl0oGFMvHST33VA0oFg6VenYUDigYrYHaAcX8hmh0X/mAYuaMqedbHQKKOZOmniOaBBSj5009B/UJKMZNnXqOaxVQjJg99ZzSLaCggLUaBhRCQ8R3Vs+A4qEUqOcBbQOKk0FQz2OeXl8+stcw17e/gyYdRf+AbrYlkY7uQgFhhs57ICxAQJAQECQEBAkBQUJAkBAQJAQECQFBQkCQEBAkBAQJAUFCQJAQECQEBAkBQUJAkBAQJAQECQFBQkCQEBAkBAQJAUFCQJAQECQEBAkBQUJAkBAQJAQECQFBQkCQEBAkBAQJAUFCQJAQECQEBMkf3/RvjnUtCUUAAAAASUVORK5CYII=";
+const ICON_512 = "iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAIAAAB7GkOtAAAOZklEQVR4nO3cyZEc5wGE0YHMoEHQETKVVxoE2aEDFCA4mKW7ln/JfO+soGrNrxpg8Mu3r99fAOjzr9kHAMAcAgBQSgAASgkAQCkBACglAAClBACglAAAlBIAgFICAFBKAABKCQBAKQEAKCUAAKUEAKCUAACUEgCAUgIAUEoAAEoJAEApAQAoJQAApQQAoJQAAJQSAIBSAgBQSgAASgkAQCkBACglAAClBACglAAAlBIAgFICAFBKAABKCQBAKQEAKCUAAKUEAKCUAACUEgCAUgIAUEoAAEoJAEApAQAoJQAApQQAoJQAAJQSAIBSAgBQSgAASgkAQCkBACglAAClBACglAAAlBIAgFICAFBKAABKCQBAKQEAKCUAAKUEAKCUAACUEgCAUgIAUEoAAEoJAEApAQAoJQAApQQAoJQAAJQSAIBSAgBQSgAASgkAQCkBACglAAClBACglAAAlBIAgFICAFBKAABKCQBAKQEAKCUAAKUEAKCUAACUEgCAUgIAUEoAAEoJAEApAQAoJQAApQQAoJQAAJQSAIBSAgBQSgAASgkAQCkBACglAAClBACglAAAlBIAgFICAFBKAABKCQBAKQEAKCUAAKUEAKCUAACUEgCAUgIAUEoAAEoJAEApAQAoJQAApQQAoJQAAJQSAIBSAgBQSgAASgkAQCkBACglAAClBACglAAAlBIAgFICAFBKAABKCQBAKQEAKCUAAKUEAKCUAACUEgBgIX/+9cfsQygiAMAqfqy/BgwjAMASft19DRjjy7ev32cfA9DuvcX/z7//O/hIqvgFAKzLT4FbCQAw2ccrrwH3EQBgpkf2XQNuIgDANI8vuwbcQQCAOZ7ddA24nH8LCJjgzJr7V4Ou4hcAMNrJb3k/Ba4iAMB+NOASAgAMddV2a8B5AgCMc+1qa8BJ/hIYGOS+vfbXwsf4BQCMcOvXup8CxwgAcLsBA60BBwgAcK9h06wBzxIA4EaDR1kDniIAQJQ///pDBh4kAMBdJg6xBjxCAIBbTJ/g6QewPgEArrfI+C5yGMsSAOBiS83uUgezGgEArrTg4C54SIvwn4IALrP41PovRrziFwDQYvE+jScAwDW2mNctDnIYAQAusNGwbnSodxMA4KztJnW7A76JvwQGTtl6TMv/WtgvAOC4rdf/Zf/jP0kAgIMy1jPjLI4RAKBa858CCQBwRMaHc/P6vwgAcID1zyAAwHMy1p8XAQCeErP+Pv9fBAB4nPUPIwDAQ6x/HgEAilj/XwkA8LmMz3/r/4oAAJ+w/qkEAPhIxvrzJgEA3hWz/j7/3yQAwNusfzwBAN5g/RsIAPCa9S8hAEAm6/8pAQD+IePz3/o/QgCAv1n/KgIA/F/G+vM4AQBeXoLW3+f/4wQAsP6lBADaWf9aAgAksP4HCABUy/j8t/7HCAD0sv7lBABKZaw/ZwgANIpZf5//ZwgA1LH+/CAA0MX685MAAPux/pcQACiS8flv/a8iANDC+vOKAECFjPXnWgIA+WLW3+f/tQQAwll/3iMAkMz68wEBAFZn/W8iABAr4/Pf+t9HACCT9edTAgCBMtafuwkApIlZf5//dxMAiGL9eZwAQA7rz1MEAEJYf54lAMBCrP9IAgAJMj7/rf9gAgDbs/4cIwCwt4z1ZwoBgI3FrL/P/ykEAHZl/TlJAGBL1p/zBACYxvrPJQCwn4zPf+s/nQDAZqw/VxEA2EnG+rMIAYBtxKy/z/9FCADswfpzOQGADVh/7iAAwCDWfzUCAKvL+Py3/gsSAFia9ec+AgDrylh/liUAsKiY9ff5vywBgBVZfwYQAFiO9WcMAQBuYf3XJwCwlozPf+u/BQGAhVh/RhIAWEXG+rMRAYAlxKy/z/+NCADMZ/2ZQgBgMuvPLAIAM1l/JhIA4CzrvykBgGkyPv+t/74EAOaw/kwnADBBxvqzOwGA0WLW3+f/7gQAhrL+rEMAYBzrz1IEAHiO9Y8hADBIxue/9U8iADCC9WdBAgC3y1h/8ggA3Ctm/X3+5xEAuJH1Z2UCAHex/ixOAICPWP9gArCEmE9Ffsq4p9Y/mwDM92MpMvaCHzLupvWPJwCT/boUGauB+8guBGCm35fCduwu5g76/G8gANO8txQxC1Io5t5Z/xICMMfHSxGzI1Vi7pr17yEAEzyyFDFrUiLmfln/KgIw2uNLEbMp7ML6txGAoZ7ddA3YQsZtsv6FBGCcYzORMS7B3CD2JQCDnJkJE7OsmFvj87+TAIxwfiZihiZJzE2x/rUE4HZXzUTM3GSIuR3Wv5kA3OvamYgZnd3F3AjrX04AbnTHTMRMD9NZfwTgLvcttQbMlXH9rT8vAnCTuzciY4N2lHHlrT8/CMD1xmxExhLtxTUnjABcbORG2KORYq62z39+EoArjd+ImFVaXMx1tv78SgAuM2sjYrZpWTFX2PrzigBcY+5GxCwU97H+/E4ALrDC/q5wDJEyLqz1500CcNY6A7HOkcTIuKTWn/cIwCmrDcRqx7M1F5N4AnDcmgOx5lFtJ+Yy+vznAwJw0MoDsfKxbSHmAlp/PiYAR6w/EOsf4bJiLp3151MC8LRdBmKX4+QO1p9HCMBz9lrVvY52BRlXzPrzIAF4wo7rsOMxz5Jxraw/jxOAR+27Dvse+UiuEoUE4CG7r8Pux3+3mOvj85+nCMDnMtYh4yzuEHNlrD/PEoBPxKzDS9a5XCXmmlh/DhCAj8Ssw095Z3RGzNWw/hwjAO+KWYdXUs+rlvXnMAF4V/B7pQEvKRch+CllAAH4SPDblTF/h2WcfvDzyRgC8IngdyxjBA+oPXF4RQA+pwFJYk45+LFkGAF4SPDLFjOIj4g52eAHkpEE4FHBr1zMLH4s5jSDH0UGE4AnBL94MeMYL/ghZDwBeE7w65fdgIyzC378mEIAnhb8Emas5O8yziv4wWMWATgi+FXM2Mpf5Z0RXEUADtKALcScS/DzxkQCcFzwO5mxmxln8RL9pDGXAJwS/Gbuvp67H/9Pwc8Y0wnAWcHvZ8yG7iv46WIFAnCB4Ld00wZsetivBD9XLOLLt6/fZx9DiIzRec9GY5RxIza64OzLL4DLZL+xu6zqLscJKxCAK2nAXOsf4YOyHyTWIQAXy351V17YlY/tKdmPEEsRgOtlv8Br7uyaR3VA9sPDagTgFtmvcczarib7sWFBAnCX7Jd5qQYsdTCHZT8wrEkAbpT9Si8yu4scxknZjwrLEoB7Zb/Y08d3+gHA1gTgdhqQ9399rewnhJUJwAjZb/iUIbb+cJ4ADJL9ng+eY+sPlxCAcbLf9mGjbP3hKgIwVPY7HzPNA2Q/CexCAEbLfvPvbkBGY7KfATYiABNkv//3bbT1h2sJwBzZK3DHUmesPyxFAKbRgFn/tImybzrbEYCZsufgqtW2/nATAZgsexTOb7f1h/sIwHzZ0xCz4Gdk32L2JQBLyB6Iww3IiEf2zWVrArCK7Jk4MOXWH+4mAAvJHounBj1j/WFxArAWDXj8f7a+7LtJAAFYTvZqfDru1h+GEYAVZW/HBxNv/WEkAVhU9oLEDP2bsu8dSQRgXdk78nsDMqqQfdcIIwBLy16TXxff+sN4ArC67E35sfsZ6w/b+fLt6/fZx8DnTOT6slNNJL8A9mBcFucGsSMB2IaJWZZbw6YEYCeGZkFuCvvydwBb8lcCi7D+bM0vgC3ZnRW4C+xOAHZlfYCTBGBjGjCRi08AAdibGZrCZSeDAGzPGA3mghNDABKYpGFcapIIQAjDNICLTBgByGGebuXykkcAohipm7iwRBKANKYKeJAABNKAa7mepBKATDbrKq4kwQQgluU6zzUkmwAks19nuHrEE4BwVuwY140GApDPlj3LFaOEAFSwaMDvBKCFBjzIhaKHABQxbZ9yiagiAF0M3AdcHNoIQB0z9yaXhUIC0MjYveKC0EkASpm8n1wKaglAL8MH5QSgmga4AjQTgHbNC9h87vAiALy07mDnWcOvBICXl741bDtfeJMA8H89m9hzpvAxAeBvDcvYcI7wIAHgH+wj9BAAXgtuQPCpwQECwBsihzLypOAMAeBtYXMZdjpwCQHgXTGjGXMicC0B4CMB0xlwCnATAeATWw/o1gcPdxMAPrfpjG562DCMAPAQYwp5BIBH7dWAvY4WphAAnrDLqu5ynDCXAPCc9bd1/SOERQgAT1t5YVc+NliNAHDEmju75lHBsgSAg1Zb29WOB9YnABxnc2FrAsApizRgkcOAvQgAZ00f3+kHAJsSAC4wcYKtPxwmAFxjyhBbfzhDALjM4Dm2/nCSAHClYaNs/eG8L9++fp99DAT6868/bvonm364il8A3OKmmbb+cCEB4C6Xj7X1h2v5IyBud/6Pg0w/3EEAGOfZEth9uJUAMMHHJbD7MIYAAJTyl8AApQQAoJQAAJQSAIBSAgBQSgAASgkAQCkBACglAAClBACglAAAlBIAgFICAFBKAABKCQBAKQEAKCUAAKUEAKCUAACUEgCAUgIAUEoAAEoJAEApAQAoJQAApQQAoJQAAJQSAIBSAgBQSgAASgkAQCkBACglAAClBACglAAAlBIAgFICAFBKAABKCQBAKQEAKCUAAKUEAKCUAACUEgCAUgIAUEoAAEoJAEApAQAoJQAApQQAoJQAAJQSAIBSAgBQSgAASgkAQCkBACglAAClBACglAAAlBIAgFICAFBKAABKCQBAKQEAKCUAAKUEAKCUAACUEgCAUgIAUEoAAEoJAEApAQAoJQAApQQAoJQAAJQSAIBSAgBQSgAASgkAQCkBACglAAClBACglAAAlBIAgFICAFBKAABKCQBAKQEAKCUAAKUEAKCUAACUEgCAUgIAUEoAAEoJAEApAQAoJQAApQQAoJQAAJQSAIBSAgBQSgAASgkAQCkBACglAAClBACglAAAlPofOJXZAqazir8AAAAASUVORK5CYII=";
+app.get("/manifest.json", (req, res) => {
+  res.json({
+    name: "Teacher Leaves",
+    short_name: "Leaves",
+    description: "Approve student leave requests — Madha Arts and Science College",
+    start_url: "/teacher/leaves",
+    display: "standalone",
+    background_color: "#ffffff",
+    theme_color: "#4f46e5",
+    icons: [
+      { src: "/icon-192.png", sizes: "192x192", type: "image/png" },
+      { src: "/icon-512.png", sizes: "512x512", type: "image/png" },
+    ],
+  });
+});
+app.get("/apple-touch-icon.png", (req, res) => {
+  res.type("png").send(Buffer.from(ICON_APPLE_TOUCH, "base64"));
+});
+app.get("/icon-192.png", (req, res) => {
+  res.type("png").send(Buffer.from(ICON_192, "base64"));
+});
+app.get("/icon-512.png", (req, res) => {
+  res.type("png").send(Buffer.from(ICON_512, "base64"));
+});
+
 app.post("/register-token", (req, res) => {
   const regNo = normReg(req.body && req.body.regNo);
   const fcmToken = String((req.body && req.body.fcmToken) || "").trim();
@@ -548,6 +581,13 @@ app.get("/teacher/leaves", async (req, res) => {
     }).join("\n");
     res.send(
       "<!doctype html><html><head><meta charset=\"utf-8\"><title>Teacher — Leave Requests</title>" +
+      "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
+      "<meta name=\"theme-color\" content=\"#4f46e5\">" +
+      "<meta name=\"mobile-web-app-capable\" content=\"yes\">" +
+      "<meta name=\"apple-mobile-web-app-capable\" content=\"yes\">" +
+      "<meta name=\"apple-mobile-web-app-title\" content=\"Teacher Leaves\">" +
+      "<link rel=\"manifest\" href=\"/manifest.json\">" +
+      "<link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">" +
       "<style>body{font-family:sans-serif;margin:24px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:8px;text-align:left}th{background:#eee}</style>" +
       "</head><body><h1>Leave Requests</h1>" +
       (leaves.length === 0
