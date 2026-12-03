@@ -55,7 +55,7 @@ const fs = require("fs");
 const path = require("path");
 
 const PORT = parseInt(process.env.PORT || "3000", 10);
-const POLL_MINUTES = parseFloat(process.env.POLL_MINUTES || "5") || 5;
+const POLL_MINUTES = parseFloat(process.env.POLL_MINUTES || "15") || 15;
 const SERVICE_ACCOUNT_PATH = process.env.FIREBASE_SERVICE_ACCOUNT_PATH ||
   path.join(__dirname, "service-account.json");
 
@@ -305,14 +305,11 @@ async function notifyStudent(student, record, newPct, tokens) {
 // ---------------------------------------------------------------------------
 async function pollOnce() {
   try {
-    const [students, attendance] = await Promise.all([
-      fetchCollection("students"),
-      fetchCollection("attendance"),
-    ]);
+    // Read attendance FIRST: if nothing is new, skip the students fetch
+    // entirely. The old code fetched all 282 students on every poll
+    // even when nothing had changed (v1.13 read fix).
+    const attendance = await fetchCollection("attendance");
     attendanceRecordsSeen = attendance.length;
-    const byId = {};
-    for (const s of students) byId[s.id] = s;
-
     const seen = new Set(state.seenIds);
     const fresh = attendance.filter((r) => !seen.has(r.id));
     if (fresh.length === 0) {
@@ -320,6 +317,9 @@ async function pollOnce() {
       return;
     }
     console.log("[poll] " + attendance.length + " attendance records, " + fresh.length + " new.");
+    const students = await fetchCollection("students");
+    const byId = {};
+    for (const s of students) byId[s.id] = s;
 
     const tokens = readJson(TOKENS_FILE, {});
     for (const record of fresh) {
