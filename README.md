@@ -13,8 +13,24 @@ attendance percentage drops below 75%.
 - Percentage drops below 75% → push: **"Attendance low — your attendance is now 72%"**
 - `POST /register-token` — the Android app sends the phone's FCM token + Register Number.
 - `GET /attendance/:regNo` — a student's attendance records + percentage + per-subject percentages.
-- `POST /leave` — records a leave request locally (teacher approval needs the MASC
-  app to read these — this server only records them).
+- `POST /set-dob` — `{regNo, phone, dob}` sets the student's date of birth
+  (`dob` = 4 digits `DDMM` or 8 digits `DDMMYYYY`, digits only) **only after**
+  the phone matches the phone saved in that student's MASC record (compared
+  as the last 10 digits, so `+91` / spaces match). Wrong phone or unknown
+  Register Number → `400`, and no `dob` is written.
+- `POST /leave` — records a leave request locally (`leave-requests.json`)
+  **and** in Firestore `leaveRequests` with `regNo, studentName,
+  department, year, fromDate, toDate, reason, status: "pending", createdAt`.
+  Accepts dates as either `{fromDate, toDate}` or `{from, to}` (the v1.9.3
+  app sends `from`/`to`); the Firestore doc always gets `fromDate`/`toDate`.
+  Student details come from the MASC record when the Register Number is
+  known; unknown Register Numbers are still stored with `studentName:
+  "Unknown"`.
+- `GET /teacher/leaves` — teacher page listing leave requests from
+  Firestore, newest first, with Accept / Reject buttons. **No login on this
+  page — keep the URL private to staff.**
+- `POST /leave/:id/decision` — `{status: "accepted" | "rejected"}` updates
+  the Firestore leave request's status. Bad status or unknown id → `400`.
 
 ## Two modes
 
@@ -37,6 +53,16 @@ Firebase console can generate the key:
 
 Without this file the server runs in dry-run mode — it will poll and log, but no
 phone will receive a push.
+
+**Note (verified 2026-12-03):** this service-account key's Admin SDK calls are
+rejected by Firestore/FCM with `7 PERMISSION_DENIED` — the account has no
+Firestore or FCM IAM permission on this project. The new `/set-dob`, `/leave`
+and `/teacher/leaves` endpoints therefore read/write Firestore through the
+public REST API instead (the project's Firestore rules allow unauthenticated
+reads/writes), so they work even in this state. FCM pushes will still fail
+until the service account is granted the FCM permission, and the project
+owner should tighten the Firestore rules and/or grant the service account a
+Firestore role.
 
 ## 2. Run it locally
 

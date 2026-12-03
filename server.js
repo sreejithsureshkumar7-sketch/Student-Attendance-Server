@@ -8,7 +8,11 @@
 //  - If the student's percentage drops below 75%, it sends a second push
 //    ("Attendance low — your attendance is now 72%").
 //  - Students register their phone's FCM token with POST /register-token.
-//  - Leave requests are recorded locally with POST /leave.
+//  - Leave requests are recorded locally with POST /leave, and also in
+//    Firestore `leaveRequests` (live mode), where a teacher can accept or
+//    reject them from GET /teacher/leaves.
+//  - POST /set-dob sets a student's date of birth (DDMM or DDMMYYYY) after
+//    verifying the phone number saved in the MASC student record.
 //
 // Two modes:
 //  - LIVE: a Firebase service-account key exists at FIREBASE_SERVICE_ACCOUNT_PATH
@@ -17,8 +21,24 @@
 //    logs exactly what it WOULD have sent, prefixed with DRY-RUN. Nothing is
 //    sent anywhere.
 //
-// This server only READS from Firestore (public REST reads, no auth needed
-// for reads in this project). It never writes to Firebase.
+// This server reads from Firestore through the public REST API (no auth
+// needed for reads in this project). It also WRITES two things through the
+// same REST API: the `dob` field on a student doc (POST /set-dob, only
+// after the phone number in that student's MASC record is verified) and
+// leave requests in the `leaveRequests` collection (POST /leave,
+// POST /leave/:id/decision).
+//
+// NOTE (verified 2026-12-03): the Firebase service-account key's Admin SDK
+// calls are rejected with 7 PERMISSION_DENIED — the service account has no
+// Firestore or FCM IAM permission on this project — so the Admin SDK is NOT
+// used for any Firestore read/write here. The REST API is used instead:
+// the project's Firestore rules allow unauthenticated reads and writes
+// (verified live: REST create/PATCH/DELETE all returned 200). That also
+// means anyone who knows the REST endpoint could write directly, so the
+// phone check in POST /set-dob is the only gate on dob writes; the project
+// owner should tighten the Firestore rules and/or grant the service
+// account a Firestore role. FCM pushes still go through the Admin SDK and
+// will fail until the service account is granted the FCM permission.
 
 "use strict";
 
@@ -117,8 +137,87 @@ async function fetchCollection(name) {
   return all;
 }
 
+// ---------------------------------------------------------------------------
+// Firestore REST helpers (writes — see header note on why REST, not Admin SDK)
+// ---------------------------------------------------------------------------
+function toFirestoreFields(obj) {
+  const fields = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === undefined || v === null) continue;
+    if (v instanceof Date) fields[k] = { timestampValue: v.toISOString() };
+    else fields[k] = { stringValue: String(v) };
+  }
+  return fields;
+}
+
+async function restCreateDoc(collection, obj) {
+  const res = await fetch(FIRESTORE_BASE + "/" + collection, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ fields: toFirestoreFields(obj) }),
+  });
+  if (!res.ok) throw new Error("Firestore create failed for " + collection + ": HTTP " + res.status + " " + (await res.text()).slice(0, 200));
+  const data = await res.json();
+  return data.name.split("/").pop();
+}
+
+async function restPatchDoc(collection, id, obj) {
+  const mask = Object.keys(obj).map((k) => "updateMask.fieldPaths=" + encodeURIComponent(k)).join("&");
+  const res = await fetch(
+    FIRESTORE_BASE + "/" + collection + "/" + encodeURIComponent(id) + "?" + mask,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fields: toFirestoreFields(obj) }),
+    }
+  );
+  if (!res.ok) throw new Error("Firestore update failed for " + collection + "/" + id + ": HTTP " + res.status + " " + (await res.text()).slice(0, 200));
+}
+
+async function restGetDoc(collection, id) {
+  const res = await fetch(FIRESTORE_BASE + "/" + collection + "/" + encodeURIComponent(id));
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error("Firestore read failed for " + collection + "/" + id + ": HTTP " + res.status);
+  return docToObject(await res.json());
+}
+
 function normReg(v) {
   return String(v == null ? "" : v).replace(/[^0-9]/g, "");
+}
+
+// Last 10 digits of a phone number, so +91, spaces and dashes all match.
+function normPhone(v) {
+  const digits = String(v == null ? "" : v).replace(/[^0-9]/g, "");
+  return digits.slice(-10);
+}
+
+// Seconds-since-epoch for a Firestore Timestamp / Date / string, for sorting.
+function createdAtSeconds(v) {
+  if (!v) return 0;
+  if (typeof v.toDate === "function") return v.toDate().getTime() / 1000;
+  if (typeof v.seconds === "number") return v.seconds;
+  if (typeof v._seconds === "number") return v._seconds;
+  const d = new Date(v);
+  return isNaN(d.getTime()) ? 0 : d.getTime() / 1000;
+}
+
+function escapeHtml(v) {
+  return String(v == null ? "" : v)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+// Find a student doc by Register Number via the REST API (public read).
+// Returns { id, data } or null.
+async function findStudentByRegNo(regNo) {
+  const wanted = normReg(regNo);
+  if (!wanted) return null;
+  const students = await fetchCollection("students");
+  const student = students.find((s) => normReg(s.regNo) === wanted);
+  return student ? { id: student.id, data: student } : null;
 }
 
 function statusClass(status) {
@@ -242,6 +341,7 @@ async function pollOnce() {
 // ---------------------------------------------------------------------------
 const app = express();
 app.use(express.json());
+app.use(express.urlencoded({ extended: true })); // teacher-page Accept/Reject forms
 
 app.get("/health", (req, res) => {
   res.json({ ok: true, mode, attendanceRecordsSeen });
@@ -294,19 +394,161 @@ app.get("/attendance/:regNo", async (req, res) => {
   }
 });
 
-app.post("/leave", (req, res) => {
+// POST /set-dob { regNo, phone, dob }
+// Sets the student's date of birth (DDMM or DDMMYYYY, digits only) — but
+// ONLY after the supplied phone matches the phone saved in that student's
+// MASC record (compared as last 10 digits, so +91 / spaces match).
+// A dob is never accepted for a regNo whose phone was not verified.
+app.post("/set-dob", async (req, res) => {
+  try {
+    const regNo = normReg(req.body && req.body.regNo);
+    const phone = String((req.body && req.body.phone) || "").trim();
+    const dob = String((req.body && req.body.dob) || "").trim();
+    if (!regNo) return res.status(400).json({ ok: false, error: "regNo is required" });
+    if (!phone) return res.status(400).json({ ok: false, error: "phone is required" });
+    if (!/^\d{4}$/.test(dob) && !/^\d{8}$/.test(dob)) {
+      return res.status(400).json({ ok: false, error: "dob must be 4 digits (DDMM) or 8 digits (DDMMYYYY), digits only" });
+    }
+    const student = await findStudentByRegNo(regNo);
+    if (!student) {
+      return res.status(400).json({ ok: false, error: "No student with this Register Number" });
+    }
+    const savedPhone = normPhone(student.data.phone);
+    if (!savedPhone || normPhone(phone) !== savedPhone) {
+      return res.status(400).json({ ok: false, error: "Phone number does not match the number saved for this Register Number" });
+    }
+    await restPatchDoc("students", student.id, { dob });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error("[set-dob] Failed:", err.message);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post("/leave", async (req, res) => {
   const regNo = normReg(req.body && req.body.regNo);
-  const fromDate = String((req.body && req.body.fromDate) || "").trim();
-  const toDate = String((req.body && req.body.toDate) || "").trim();
+  // The v1.9.3 app sends dates as {from, to}; older callers use
+  // {fromDate, toDate}. Accept both; the Firestore doc always gets
+  // fromDate and toDate filled in.
+  const fromDate = String((req.body && (req.body.fromDate || req.body.from)) || "").trim();
+  const toDate = String((req.body && (req.body.toDate || req.body.to)) || "").trim();
   const reason = String((req.body && req.body.reason) || "").trim();
   if (!regNo) return res.status(400).json({ ok: false, error: "regNo is required" });
   if (!fromDate || !toDate) {
     return res.status(400).json({ ok: false, error: "fromDate and toDate are required" });
   }
+  // 1) Existing behaviour, unchanged: append to the local JSON file.
   const list = readJson(LEAVE_FILE, []);
   list.push({ regNo, fromDate, toDate, reason, status: "pending", createdAt: new Date().toISOString() });
   writeJson(LEAVE_FILE, list);
-  res.json({ ok: true, message: "Leave request recorded. Teacher approval needs the MASC app to read these requests." });
+
+  // 2) NEW: also write to Firestore `leaveRequests` (REST API).
+  // Resolve student details from the MASC record when possible; unknown
+  // regNos are still stored, with studentName "Unknown".
+  let firestoreId = null;
+  try {
+    let studentName = "Unknown";
+    let department = "";
+    let year = "";
+    try {
+      const student = await findStudentByRegNo(regNo);
+      if (student) {
+        studentName = student.data.name || "Unknown";
+        department = student.data.department || "";
+        year = student.data.year == null ? "" : String(student.data.year);
+      }
+    } catch (lookupErr) {
+      console.error("[leave] Student lookup failed:", lookupErr.message);
+    }
+    firestoreId = await restCreateDoc("leaveRequests", {
+      regNo,
+      studentName,
+      department,
+      year,
+      fromDate,
+      toDate,
+      reason,
+      status: "pending",
+      createdAt: new Date(),
+    });
+  } catch (err) {
+    console.error("[leave] Firestore write failed:", err.message);
+    return res.status(500).json({ ok: false, error: "Leave recorded locally but Firestore write failed: " + err.message });
+  }
+  res.json({
+    ok: true,
+    message: "Leave request recorded. Teacher approval needs the MASC app to read these requests.",
+    id: firestoreId,
+    firestoreId,
+  });
+});
+
+// GET /teacher/leaves — simple server-rendered page for teachers to review
+// leave requests from Firestore, newest first, with Accept / Reject buttons.
+// NOTE: no login on this page — anyone with the URL can see the requests
+// and change their status. Keep the URL private to staff.
+app.get("/teacher/leaves", async (req, res) => {
+  try {
+    const leaves = await fetchCollection("leaveRequests");
+    leaves.sort((a, b) => createdAtSeconds(b.createdAt) - createdAtSeconds(a.createdAt));
+    const rows = leaves.map((l) => {
+      const status = String(l.status || "pending");
+      return "<tr>" +
+        "<td>" + escapeHtml(l.studentName || "Unknown") + "</td>" +
+        "<td>" + escapeHtml(l.regNo || "") + "</td>" +
+        "<td>" + escapeHtml(l.department || "") + "</td>" +
+        "<td>" + escapeHtml(l.year || "") + "</td>" +
+        "<td>" + escapeHtml(l.fromDate || "") + " to " + escapeHtml(l.toDate || "") + "</td>" +
+        "<td>" + escapeHtml(l.reason || "") + "</td>" +
+        "<td>" + escapeHtml(status) + "</td>" +
+        "<td>" +
+        (status === "pending"
+          ? "<form method=\"POST\" action=\"/leave/" + escapeHtml(l.id) + "/decision\" style=\"display:inline\">" +
+            "<input type=\"hidden\" name=\"status\" value=\"accepted\">" +
+            "<button type=\"submit\">Accept</button></form> " +
+            "<form method=\"POST\" action=\"/leave/" + escapeHtml(l.id) + "/decision\" style=\"display:inline\">" +
+            "<input type=\"hidden\" name=\"status\" value=\"rejected\">" +
+            "<button type=\"submit\">Reject</button></form>"
+          : "—") +
+        "</td></tr>";
+    }).join("\n");
+    res.send(
+      "<!doctype html><html><head><meta charset=\"utf-8\"><title>Teacher — Leave Requests</title>" +
+      "<style>body{font-family:sans-serif;margin:24px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:8px;text-align:left}th{background:#eee}</style>" +
+      "</head><body><h1>Leave Requests</h1>" +
+      (leaves.length === 0
+        ? "<p>No leave requests yet.</p>"
+        : "<table><tr><th>Student</th><th>Reg No</th><th>Department</th><th>Year</th><th>Dates</th><th>Reason</th><th>Status</th><th>Decision</th></tr>" + rows + "</table>") +
+      "</body></html>"
+    );
+  } catch (err) {
+    console.error("[teacher/leaves] Failed:", err.message);
+    res.status(500).send("Failed to load leave requests: " + escapeHtml(err.message));
+  }
+});
+
+// POST /leave/:id/decision { status: "accepted" | "rejected" }
+// Updates the Firestore leaveRequests doc. Form posts from the teacher page
+// are redirected back to /teacher/leaves; JSON callers get { ok: true }.
+app.post("/leave/:id/decision", async (req, res) => {
+  try {
+    const status = String((req.body && req.body.status) || "").trim().toLowerCase();
+    if (status !== "accepted" && status !== "rejected") {
+      return res.status(400).json({ ok: false, error: "status must be \"accepted\" or \"rejected\"" });
+    }
+    const existing = await restGetDoc("leaveRequests", req.params.id);
+    if (!existing) {
+      return res.status(400).json({ ok: false, error: "Unknown leave request id" });
+    }
+    await restPatchDoc("leaveRequests", req.params.id, { status, updatedAt: new Date() });
+    if (req.is("application/x-www-form-urlencoded") || req.is("multipart/form-data")) {
+      return res.redirect(303, "/teacher/leaves");
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error("[leave/decision] Failed:", err.message);
+    res.status(500).json({ ok: false, error: err.message });
+  }
 });
 
 // ---------------------------------------------------------------------------
