@@ -9,8 +9,12 @@
 //    ("Attendance low — your attendance is now 72%").
 //  - Students register their phone's FCM token with POST /register-token.
 //  - Leave requests are recorded locally with POST /leave, and also in
-//    Firestore `leaveRequests` (live mode), where a teacher can accept or
-//    reject them from GET /teacher/leaves.
+//    Firestore `studentLeaveRequests` (live mode) — the SAME collection the
+//    Madha app and the Student-Attendance-Check app use — where a teacher
+//    can accept or reject them from GET /teacher/leaves. One shared
+//    collection is the single source of truth, so a leave applied in the
+//    student app shows on the teacher page, and a decision made there is
+//    visible back in the student app and in the Madha app.
 //  - POST /set-dob sets a student's date of birth (DDMM or DDMMYYYY) after
 //    verifying the phone number saved in the MASC student record.
 //
@@ -25,8 +29,12 @@
 // needed for reads in this project). It also WRITES two things through the
 // same REST API: the `dob` field on a student doc (POST /set-dob, only
 // after the phone number in that student's MASC record is verified) and
-// leave requests in the `leaveRequests` collection (POST /leave,
-// POST /leave/:id/decision).
+// leave requests in the `studentLeaveRequests` collection (POST /leave,
+// POST /leave/:id/decision) — the same collection the Madha app and the
+// Student-Attendance-Check app read and write, so all three stay in sync.
+// (The old `leaveRequests` collection is the Madha app's STAFF leave list;
+// student leaves must never be written there, or they would show up as
+// staff leave.)
 //
 // NOTE (verified 2026-12-03): the Firebase service-account key's Admin SDK
 // calls are rejected with 7 PERMISSION_DENIED — the service account has no
@@ -442,33 +450,50 @@ app.post("/leave", async (req, res) => {
   list.push({ regNo, fromDate, toDate, reason, status: "pending", createdAt: new Date().toISOString() });
   writeJson(LEAVE_FILE, list);
 
-  // 2) NEW: also write to Firestore `leaveRequests` (REST API).
+  // 2) NEW: also write to Firestore `studentLeaveRequests` (REST API) —
+  // the SAME collection the Madha app and the Student-Attendance-Check
+  // app use, with the same field shape, so the teacher page, the Madha
+  // Student Leave page and the student app all see the same leave and
+  // the same decision. (Do NOT write to `leaveRequests` — that is the
+  // Madha app's staff-leave list.)
   // Resolve student details from the MASC record when possible; unknown
   // regNos are still stored, with studentName "Unknown".
   let firestoreId = null;
   try {
     let studentName = "Unknown";
+    let studentId = "";
+    let roll = "";
     let department = "";
     let year = "";
+    let section = "";
     try {
       const student = await findStudentByRegNo(regNo);
       if (student) {
+        studentId = student.id;
         studentName = student.data.name || "Unknown";
+        roll = student.data.roll == null ? "" : String(student.data.roll);
         department = student.data.department || "";
         year = student.data.year == null ? "" : String(student.data.year);
+        section = student.data.section || "";
       }
     } catch (lookupErr) {
       console.error("[leave] Student lookup failed:", lookupErr.message);
     }
-    firestoreId = await restCreateDoc("leaveRequests", {
-      regNo,
+    firestoreId = await restCreateDoc("studentLeaveRequests", {
+      studentId,
       studentName,
+      roll,
       department,
       year,
+      section,
+      date: fromDate,
       fromDate,
       toDate,
       reason,
-      status: "pending",
+      status: "Pending",
+      decidedBy: "",
+      decidedAt: "",
+      submittedBy: regNo,
       createdAt: new Date(),
     });
   } catch (err) {
@@ -477,32 +502,41 @@ app.post("/leave", async (req, res) => {
   }
   res.json({
     ok: true,
-    message: "Leave request recorded. Teacher approval needs the MASC app to read these requests.",
+    message: "Leave request recorded. It shows on the teacher page (/teacher/leaves), in the Madha app Student Leave page, and back in the student app once decided.",
     id: firestoreId,
     firestoreId,
   });
 });
 
 // GET /teacher/leaves — simple server-rendered page for teachers to review
-// leave requests from Firestore, newest first, with Accept / Reject buttons.
+// leave requests from Firestore `studentLeaveRequests` (the same collection
+// the Madha app and the Student-Attendance-Check app use), newest first,
+// with Accept / Reject buttons. Reg No comes from `submittedBy` (the
+// student's Register Number, as the student app writes it) falling back to
+// `roll`. Dates come from fromDate/toDate, falling back to `date` for
+// single-day leaves applied in the Madha app. Status is compared
+// case-insensitively because the apps store "Pending"/"Accepted"/"Rejected".
 // NOTE: no login on this page — anyone with the URL can see the requests
 // and change their status. Keep the URL private to staff.
 app.get("/teacher/leaves", async (req, res) => {
   try {
-    const leaves = await fetchCollection("leaveRequests");
+    const leaves = await fetchCollection("studentLeaveRequests");
     leaves.sort((a, b) => createdAtSeconds(b.createdAt) - createdAtSeconds(a.createdAt));
     const rows = leaves.map((l) => {
-      const status = String(l.status || "pending");
+      const status = String(l.status || "Pending");
+      const isPending = status.trim().toLowerCase() === "pending";
+      const fromDate = l.fromDate || l.date || "";
+      const toDate = l.toDate || l.date || "";
       return "<tr>" +
         "<td>" + escapeHtml(l.studentName || "Unknown") + "</td>" +
-        "<td>" + escapeHtml(l.regNo || "") + "</td>" +
+        "<td>" + escapeHtml(l.submittedBy || l.roll || "") + "</td>" +
         "<td>" + escapeHtml(l.department || "") + "</td>" +
         "<td>" + escapeHtml(l.year || "") + "</td>" +
-        "<td>" + escapeHtml(l.fromDate || "") + " to " + escapeHtml(l.toDate || "") + "</td>" +
+        "<td>" + escapeHtml(fromDate) + " to " + escapeHtml(toDate) + "</td>" +
         "<td>" + escapeHtml(l.reason || "") + "</td>" +
         "<td>" + escapeHtml(status) + "</td>" +
         "<td>" +
-        (status === "pending"
+        (isPending
           ? "<form method=\"POST\" action=\"/leave/" + escapeHtml(l.id) + "/decision\" style=\"display:inline\">" +
             "<input type=\"hidden\" name=\"status\" value=\"accepted\">" +
             "<button type=\"submit\">Accept</button></form> " +
@@ -528,19 +562,27 @@ app.get("/teacher/leaves", async (req, res) => {
 });
 
 // POST /leave/:id/decision { status: "accepted" | "rejected" }
-// Updates the Firestore leaveRequests doc. Form posts from the teacher page
-// are redirected back to /teacher/leaves; JSON callers get { ok: true }.
+// Updates the Firestore `studentLeaveRequests` doc — the same collection
+// the Madha app and the student app read — with the Madha convention
+// "Accepted"/"Rejected" plus decidedBy/decidedAt, so the decision shows
+// in the Madha Student Leave page and back in the student app.
+// Form posts from the teacher page are redirected back to /teacher/leaves;
+// JSON callers get { ok: true }.
 app.post("/leave/:id/decision", async (req, res) => {
   try {
     const status = String((req.body && req.body.status) || "").trim().toLowerCase();
     if (status !== "accepted" && status !== "rejected") {
       return res.status(400).json({ ok: false, error: "status must be \"accepted\" or \"rejected\"" });
     }
-    const existing = await restGetDoc("leaveRequests", req.params.id);
+    const existing = await restGetDoc("studentLeaveRequests", req.params.id);
     if (!existing) {
       return res.status(400).json({ ok: false, error: "Unknown leave request id" });
     }
-    await restPatchDoc("leaveRequests", req.params.id, { status, updatedAt: new Date() });
+    await restPatchDoc("studentLeaveRequests", req.params.id, {
+      status: status === "accepted" ? "Accepted" : "Rejected",
+      decidedBy: "teacher",
+      decidedAt: new Date(),
+    });
     if (req.is("application/x-www-form-urlencoded") || req.is("multipart/form-data")) {
       return res.redirect(303, "/teacher/leaves");
     }
