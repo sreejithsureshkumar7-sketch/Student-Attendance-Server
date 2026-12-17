@@ -226,7 +226,7 @@ function pollOnce() {
 // Express app
 // ---------------------------------------------------------------------------
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: "2mb" })); // /mirror batches: full attendance save
 app.use(express.urlencoded({ extended: true })); // teacher-page Accept/Reject forms
 
 // ---------------------------------------------------------------------------
@@ -629,6 +629,179 @@ app.post("/leave/:id/decision", async (req, res) => {
     console.error("[leave/decision] Failed:", err.message);
     res.status(500).json({ ok: false, error: err.message });
   }
+});
+
+// ---------------------------------------------------------------------------
+// Secure Supabase mirror — POST /mirror (2026-12-17)
+//
+// Sree's decision: Supabase stays CONNECTED as the write mirror AND locked
+// to outsiders. The app no longer talks to Supabase (and holds no Supabase
+// key at all). Instead:
+//   Madha app (signed-in staff) --Firebase ID token--> this server
+//     --service_role key, Render env only--> Supabase
+// Supabase RLS denies anon/authenticated completely; only service_role
+// (this server) can write, and only after the caller is proven to be a
+// Madha staff account (userProfiles/{uid} role check, same as teacher
+// login). The service key lives ONLY in process.env.SUPABASE_SERVICE_KEY
+// on Render — never in code, chat, or the app. Until that env var is set,
+// /mirror answers 503 "mirror not configured" and the app carries on
+// normally (Firebase is primary; the mirror is fire-and-forget).
+//
+// Body: { ops: [ {table, op:"upsert", row:{id,...}} |
+//                {table, op:"delete", id} ] }   (max 500 ops)
+//   or a single op object. Tables and columns are whitelisted below;
+//   passwords are never mirrored (a password field is stripped).
+// CORS is permissive-ish because the Android WebView sends Origin "null";
+// the Firebase ID token + staff-role check is the real protection.
+// ---------------------------------------------------------------------------
+const SUPABASE_URL = (process.env.SUPABASE_URL || "https://ixmwgztcfcqrwobvshvn.supabase.co").replace(/\/+$/, "");
+const MIRROR_COLUMNS = {
+  students: ["id","name","roll","reg_no","department","year","section","phone","parent_phone","dob","created_at"],
+  subjects: ["id","name","department","year","semester","created_at"],
+  timetable: ["id","staff_username","day_of_week","period","subject","department","year","section","created_at"],
+  attendance: ["id","student_id","student_name","roll","reg_no","department","year","section","subject","date","period","status","marked_by","created_at"],
+  users: ["id","username","role","department","year","section","created_at"], // NO password, ever
+  leave_requests: ["id","staff_username","staff_name","from_date","to_date","reason","status","decided_by","decided_at","created_at"],
+  student_leave_requests: ["id","student_id","student_name","roll","department","year","section","date","from_date","to_date","reason","status","decided_by","decided_at","submitted_by","created_at"],
+  notifications: ["id","to_username","type","title","message","related_id","read","created_at"],
+};
+const MIRROR_ID_RE = /^[A-Za-z0-9_-]{1,200}$/;
+const MIRROR_MAX_OPS = 500;            // a full attendance save is ~300 rows
+const mirrorAuthCache = new Map();     // token hash -> {uid, role, until}
+const mirrorRate = new Map();          // uid -> {windowStart, ops}
+let mirrorNotConfiguredLogged = false;
+
+function mirrorCors(req, res) {
+  const origin = req.headers.origin || "";
+  const allowed = [
+    "https://sreejithsureshkumar7-sketch.github.io",
+    "https://mascerp.vercel.app",
+  ];
+  // Android WebView bundled assets send Origin "null" (or none).
+  if (allowed.includes(origin) || origin === "null" || origin === "" || origin.startsWith("file://")) {
+    res.set("Access-Control-Allow-Origin", origin || "*");
+  }
+  res.set("Access-Control-Allow-Methods", "POST, OPTIONS");
+  res.set("Access-Control-Allow-Headers", "Authorization, Content-Type");
+  res.set("Access-Control-Max-Age", "86400");
+  res.set("Vary", "Origin");
+}
+
+app.options("/mirror", (req, res) => { mirrorCors(req, res); res.status(204).end(); });
+
+// Prove the Bearer token belongs to a Madha staff account. Returns
+// {uid, role} or null. Cached 5 minutes per token so a 300-row attendance
+// save does not hammer Identity Toolkit / Firestore.
+async function verifyStaffToken(idToken) {
+  const key = crypto.createHash("sha256").update(idToken).digest("hex");
+  const hit = mirrorAuthCache.get(key);
+  if (hit && Date.now() < hit.until) return hit.staff;
+  const user = await verifyFirebaseIdToken(idToken);
+  let staff = null;
+  if (user) {
+    try {
+      const profile = await restGetDoc("userProfiles", user.uid, idToken);
+      if (profile && TEACHER_ROLES.includes(profile.role)) {
+        staff = { uid: user.uid, role: profile.role };
+      }
+    } catch (_) { staff = null; }
+  }
+  if (mirrorAuthCache.size > 500) mirrorAuthCache.clear();
+  mirrorAuthCache.set(key, { staff, until: Date.now() + 5 * 60 * 1000 });
+  return staff;
+}
+
+app.post("/mirror", async (req, res) => {
+  mirrorCors(req, res);
+  const m = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || "");
+  if (!m) return res.status(401).json({ ok: false, error: "Login required" });
+  const staff = await verifyStaffToken(m[1].trim());
+  if (!staff) return res.status(401).json({ ok: false, error: "Staff login required" });
+
+  const body = req.body || {};
+  const ops = Array.isArray(body.ops) ? body.ops : (body.table ? [body] : null);
+  if (!ops || ops.length === 0) return res.status(400).json({ ok: false, error: "ops required" });
+  if (ops.length > MIRROR_MAX_OPS) return res.status(400).json({ ok: false, error: "too many ops" });
+
+  // Generous per-staff sanity limit: 5000 mirrored rows / 5 minutes.
+  const now = Date.now();
+  let rate = mirrorRate.get(staff.uid);
+  if (!rate || now - rate.windowStart > 5 * 60 * 1000) { rate = { windowStart: now, ops: 0 }; mirrorRate.set(staff.uid, rate); }
+  rate.ops += ops.length;
+  if (rate.ops > 5000) return res.status(429).json({ ok: false, error: "mirror rate limit" });
+
+  // Validate everything before writing anything.
+  const upserts = new Map(); // "table|key-signature" -> {table, rows}
+  const deletes = new Map(); // table -> [ids]
+  for (const o of ops) {
+    if (!o || !MIRROR_COLUMNS[o.table]) return res.status(400).json({ ok: false, error: "unknown table" });
+    if (o.op === "delete") {
+      if (!MIRROR_ID_RE.test(String(o.id || ""))) return res.status(400).json({ ok: false, error: "bad id" });
+      if (!deletes.has(o.table)) deletes.set(o.table, []);
+      deletes.get(o.table).push(String(o.id));
+    } else if (o.op === "upsert") {
+      if (!o.row || typeof o.row !== "object" || Array.isArray(o.row)) return res.status(400).json({ ok: false, error: "row required" });
+      const row = {};
+      for (const col of MIRROR_COLUMNS[o.table]) {
+        if (o.row[col] === undefined) continue;
+        const v = o.row[col];
+        if (v !== null && !["string", "number", "boolean"].includes(typeof v)) {
+          return res.status(400).json({ ok: false, error: "bad value" });
+        }
+        if (typeof v === "string" && v.length > 2000) return res.status(400).json({ ok: false, error: "value too long" });
+        row[col] = v;
+      }
+      // Anything not whitelisted (password included) is dropped here.
+      if (!MIRROR_ID_RE.test(String(row.id || ""))) return res.status(400).json({ ok: false, error: "bad id" });
+      row.id = String(row.id);
+      // Group by exact column set so a partial update ({id, read:true})
+      // never blanks other columns of a full row in the same batch.
+      const sig = o.table + "|" + Object.keys(row).sort().join(",");
+      if (!upserts.has(sig)) upserts.set(sig, { table: o.table, rows: [] });
+      upserts.get(sig).rows.push(row);
+    } else {
+      return res.status(400).json({ ok: false, error: "unknown op" });
+    }
+  }
+
+  const serviceKey = process.env.SUPABASE_SERVICE_KEY;
+  if (!serviceKey) {
+    if (!mirrorNotConfiguredLogged) {
+      mirrorNotConfiguredLogged = true;
+      console.log("[mirror] SUPABASE_SERVICE_KEY not set on Render yet; mirror paused, app unaffected.");
+    }
+    return res.status(503).json({ ok: false, error: "mirror not configured" });
+  }
+
+  const sbHeaders = {
+    apikey: serviceKey,
+    Authorization: "Bearer " + serviceKey,
+    "Content-Type": "application/json",
+  };
+  let written = 0;
+  try {
+    for (const { table, rows } of upserts.values()) {
+      const r = await fetch(SUPABASE_URL + "/rest/v1/" + table + "?on_conflict=id", {
+        method: "POST",
+        headers: Object.assign({}, sbHeaders, { Prefer: "resolution=merge-duplicates,return=minimal" }),
+        body: JSON.stringify(rows),
+      });
+      if (!r.ok) throw new Error(table + " upsert HTTP " + r.status);
+      written += rows.length;
+    }
+    for (const [table, ids] of deletes.entries()) {
+      const r = await fetch(SUPABASE_URL + "/rest/v1/" + table + "?id=in.(" + ids.map(encodeURIComponent).join(",") + ")", {
+        method: "DELETE",
+        headers: Object.assign({}, sbHeaders, { Prefer: "return=minimal" }),
+      });
+      if (!r.ok) throw new Error(table + " delete HTTP " + r.status);
+      written += ids.length;
+    }
+  } catch (err) {
+    console.error("[mirror] Failed:", err.message); // status only, never data/keys
+    return res.status(502).json({ ok: false, error: "mirror write failed" });
+  }
+  res.json({ ok: true, written });
 });
 
 // ---------------------------------------------------------------------------
