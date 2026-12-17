@@ -53,6 +53,7 @@
 const express = require("express");
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 
 const PORT = parseInt(process.env.PORT || "3000", 10);
 const POLL_MINUTES = parseFloat(process.env.POLL_MINUTES || "15") || 15;
@@ -351,6 +352,114 @@ const app = express();
 app.use(express.json());
 app.use(express.urlencoded({ extended: true })); // teacher-page Accept/Reject forms
 
+// ---------------------------------------------------------------------------
+// Teacher-page login (security fix 2026-12-17)
+// /teacher/leaves used to have NO login — anyone with the URL could see
+// student leaves and Accept/Reject them. Now teachers log in with the same
+// username/password as the Madha app (checked against the Firestore `users`
+// collection). The session is an HMAC-signed cookie; the secret is random
+// per server boot, so a redeploy/restart simply asks teachers to log in
+// again. This only gates who can see and decide requests — it does not
+// change any leave/student data.
+// ---------------------------------------------------------------------------
+const SESSION_SECRET = crypto.randomBytes(32);
+const SESSION_COOKIE = "teacher_session";
+const SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000; // 12 hours
+const TEACHER_ROLES = ["admin", "hod", "staff", "cr", "incharge"];
+
+function makeSessionToken(username, role) {
+  const payload = Buffer.from(JSON.stringify({
+    u: username, r: role, exp: Date.now() + SESSION_MAX_AGE_MS,
+  })).toString("base64url");
+  const sig = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("hex");
+  return payload + "." + sig;
+}
+
+function verifySessionToken(token) {
+  if (!token || typeof token !== "string") return null;
+  const dot = token.lastIndexOf(".");
+  if (dot <= 0) return null;
+  const payload = token.slice(0, dot);
+  const sig = token.slice(dot + 1);
+  const expected = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("hex");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (!data.u || !data.exp || Date.now() > data.exp) return null;
+    return { username: data.u, role: data.r || "" };
+  } catch (_) {
+    return null;
+  }
+}
+
+function getTeacherSession(req) {
+  const header = req.headers.cookie || "";
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    if (part.slice(0, eq).trim() === SESSION_COOKIE) {
+      return verifySessionToken(decodeURIComponent(part.slice(eq + 1).trim()));
+    }
+  }
+  return null;
+}
+
+function teacherLoginPage(error) {
+  return "<!doctype html><html><head><meta charset=\"utf-8\"><title>Teacher Login — Leave Requests</title>" +
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
+    "<meta name=\"theme-color\" content=\"#4f46e5\">" +
+    "<meta name=\"mobile-web-app-capable\" content=\"yes\">" +
+    "<meta name=\"apple-mobile-web-app-capable\" content=\"yes\">" +
+    "<meta name=\"apple-mobile-web-app-title\" content=\"Teacher Leaves\">" +
+    "<link rel=\"manifest\" href=\"/manifest.json\">" +
+    "<link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">" +
+    "<style>body{font-family:sans-serif;margin:24px;background:#eef2ff}" +
+    ".card{max-width:380px;margin:40px auto;background:#fff;border-radius:16px;padding:24px;box-shadow:0 8px 26px rgba(79,70,229,.15)}" +
+    "h1{color:#3730a3;font-size:22px}label{display:block;font-weight:700;margin:14px 0 6px}" +
+    "input{width:100%;padding:12px;border:1px solid #cbd5e1;border-radius:12px;box-sizing:border-box;font-size:16px}" +
+    "button{width:100%;margin-top:18px;padding:14px;border:0;border-radius:999px;background:linear-gradient(135deg,#4f46e5,#7c3aed);color:#fff;font-weight:700;font-size:16px;cursor:pointer}" +
+    ".err{color:#b91c1c;font-weight:700}</style>" +
+    "</head><body><div class=\"card\"><h1>Teacher Login</h1>" +
+    "<p>Student leave requests paaka, Madha app username + password la login pannunga.</p>" +
+    (error ? "<p class=\"err\">" + escapeHtml(error) + "</p>" : "") +
+    "<form method=\"POST\" action=\"/teacher/login\">" +
+    "<label>Username</label><input name=\"username\" autocomplete=\"username\" required>" +
+    "<label>Password</label><input name=\"password\" type=\"password\" autocomplete=\"current-password\" required>" +
+    "<button type=\"submit\">Login</button></form></div></body></html>";
+}
+
+app.post("/teacher/login", async (req, res) => {
+  try {
+    const username = String((req.body && req.body.username) || "").trim();
+    const password = String((req.body && req.body.password) || "").trim();
+    if (!username || !password) {
+      return res.status(400).send(teacherLoginPage("Username + password rendu venum."));
+    }
+    const users = await fetchCollection("users");
+    const user = users.find((u) =>
+      u.username === username &&
+      u.password === password &&
+      TEACHER_ROLES.includes(String(u.role || "").toLowerCase()));
+    if (!user) {
+      return res.status(401).send(teacherLoginPage("Wrong username or password."));
+    }
+    const token = makeSessionToken(user.username, user.role);
+    res.setHeader("Set-Cookie", SESSION_COOKIE + "=" + encodeURIComponent(token) +
+      "; HttpOnly; Path=/; SameSite=Lax; Max-Age=" + Math.floor(SESSION_MAX_AGE_MS / 1000));
+    return res.redirect(303, "/teacher/leaves");
+  } catch (err) {
+    console.error("[teacher/login] Failed:", err.message);
+    return res.status(500).send(teacherLoginPage("Login error — konja neram kalichu try pannunga."));
+  }
+});
+
+app.post("/teacher/logout", (req, res) => {
+  res.setHeader("Set-Cookie", SESSION_COOKIE + "=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0");
+  return res.redirect(303, "/teacher/leaves");
+});
+
 app.get("/health", (req, res) => {
   res.json({ ok: true, mode, attendanceRecordsSeen });
 });
@@ -549,9 +658,12 @@ app.post("/leave", async (req, res) => {
 // `roll`. Dates come from fromDate/toDate, falling back to `date` for
 // single-day leaves applied in the Madha app. Status is compared
 // case-insensitively because the apps store "Pending"/"Accepted"/"Rejected".
-// NOTE: no login on this page — anyone with the URL can see the requests
-// and change their status. Keep the URL private to staff.
+// Login required (2026-12-17 security fix): teachers sign in with their
+// Madha app username/password (POST /teacher/login); without a valid
+// session this route shows the login page instead of the requests.
 app.get("/teacher/leaves", async (req, res) => {
+  const session = getTeacherSession(req);
+  if (!session) return res.send(teacherLoginPage(""));
   try {
     const leaves = await fetchCollection("studentLeaveRequests");
     leaves.sort((a, b) => createdAtSeconds(b.createdAt) - createdAtSeconds(a.createdAt));
@@ -590,6 +702,9 @@ app.get("/teacher/leaves", async (req, res) => {
       "<link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">" +
       "<style>body{font-family:sans-serif;margin:24px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:8px;text-align:left}th{background:#eee}</style>" +
       "</head><body><h1>Leave Requests</h1>" +
+      "<p>Logged in as <b>" + escapeHtml(session.username) + "</b> " +
+      "<form method=\"POST\" action=\"/teacher/logout\" style=\"display:inline\">" +
+      "<button type=\"submit\">Logout</button></form></p>" +
       (leaves.length === 0
         ? "<p>No leave requests yet.</p>"
         : "<table><tr><th>Student</th><th>Reg No</th><th>Department</th><th>Year</th><th>Dates</th><th>Reason</th><th>Status</th><th>Decision</th></tr>" + rows + "</table>") +
@@ -608,7 +723,16 @@ app.get("/teacher/leaves", async (req, res) => {
 // in the Madha Student Leave page and back in the student app.
 // Form posts from the teacher page are redirected back to /teacher/leaves;
 // JSON callers get { ok: true }.
+// Login required (2026-12-17 security fix): without a valid teacher
+// session nothing is decided. decidedBy records the logged-in username.
 app.post("/leave/:id/decision", async (req, res) => {
+  const session = getTeacherSession(req);
+  if (!session) {
+    if (req.is("application/x-www-form-urlencoded") || req.is("multipart/form-data")) {
+      return res.redirect(303, "/teacher/leaves");
+    }
+    return res.status(401).json({ ok: false, error: "Teacher login required" });
+  }
   try {
     const status = String((req.body && req.body.status) || "").trim().toLowerCase();
     if (status !== "accepted" && status !== "rejected") {
@@ -620,7 +744,7 @@ app.post("/leave/:id/decision", async (req, res) => {
     }
     await restPatchDoc("studentLeaveRequests", req.params.id, {
       status: status === "accepted" ? "Accepted" : "Rejected",
-      decidedBy: "teacher",
+      decidedBy: session.username,
       decidedAt: new Date(),
     });
     if (req.is("application/x-www-form-urlencoded") || req.is("multipart/form-data")) {
