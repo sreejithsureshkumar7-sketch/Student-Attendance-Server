@@ -1,52 +1,34 @@
-// Attendance push-notification server for the Student Attendance Check app.
-// MASC (Madha Arts and Science College) — Firebase project college-attendance-syste-62e89.
+// Attendance / teacher-leaves server for MASC (Madha Arts and Science College).
+// Firebase project college-attendance-syste-62e89.
 //
-// What it does:
-//  - Polls the MASC Firestore `attendance` collection every POLL_MINUTES.
-//  - When a teacher marks new attendance, it sends an FCM push to that
-//    student's registered phone token ("Attendance marked — Present, Maths, 2026-11-29").
-//  - If the student's percentage drops below 75%, it sends a second push
-//    ("Attendance low — your attendance is now 72%").
-//  - Students register their phone's FCM token with POST /register-token.
-//  - Leave requests are recorded locally with POST /leave, and also in
-//    Firestore `studentLeaveRequests` (live mode) — the SAME collection the
-//    Madha app and the Student-Attendance-Check app use — where a teacher
-//    can accept or reject them from GET /teacher/leaves. One shared
-//    collection is the single source of truth, so a leave applied in the
-//    student app shows on the teacher page, and a decision made there is
-//    visible back in the student app and in the Madha app.
-//  - POST /set-dob sets a student's date of birth (DDMM or DDMMYYYY) after
-//    verifying the phone number saved in the MASC student record.
+// SECURITY (Phase 2, 2026-12-17): teachers log in with real Firebase
+// Authentication (<username>@madha.local, same accounts as the Madha app).
+// The role is checked in userProfiles/{uid}. Every Firestore REST call this
+// server makes carries the logged-in teacher's Bearer ID token, so it keeps
+// working after Firestore rules are locked to authenticated users -- and
+// nothing here reads or writes Firestore without a login. ID/refresh tokens
+// live only in server memory keyed by a random session id; the cookie holds
+// just an HMAC-signed session id. Tokens are refreshed via the securetoken
+// API when they expire; logout (or a restart) clears the server session.
 //
-// Two modes:
-//  - LIVE: a Firebase service-account key exists at FIREBASE_SERVICE_ACCOUNT_PATH
-//    (default ./service-account.json) — real FCM pushes are sent.
-//  - DRY-RUN: no service-account key — the server still starts and polls, and
-//    logs exactly what it WOULD have sent, prefixed with DRY-RUN. Nothing is
-//    sent anywhere.
+// Endpoint locks:
+//  - GET /teacher/leaves, POST /leave/:id/decision: teacher session required.
+//  - GET /attendance/:regNo: teacher session required (was public student data).
+//  - POST /leave and POST /set-dob: DISABLED (410). Verified 2026-12-17 the
+//    current student app never calls this server -- it uses Firestore
+//    directly under the student's own Auth login. Unauthenticated writes
+//    must not exist, so these legacy routes are gone, not just gated.
+//  - POST /register-token: requires a valid Firebase ID token whose student
+//    email matches the regNo being registered.
+//  - Attendance poller / FCM: DISABLED. The server has no Firebase identity
+//    of its own (the service account has no Firestore/FCM IAM permission --
+//    verified 2026-12-03, 7 PERMISSION_DENIED), so polling Firestore would
+//    need unauthenticated reads. It logs once and skips; /health stays OK.
+//    Re-enable only with a properly permissioned service account.
 //
-// This server reads from Firestore through the public REST API (no auth
-// needed for reads in this project). It also WRITES two things through the
-// same REST API: the `dob` field on a student doc (POST /set-dob, only
-// after the phone number in that student's MASC record is verified) and
-// leave requests in the `studentLeaveRequests` collection (POST /leave,
-// POST /leave/:id/decision) — the same collection the Madha app and the
-// Student-Attendance-Check app read and write, so all three stay in sync.
-// (The old `leaveRequests` collection is the Madha app's STAFF leave list;
-// student leaves must never be written there, or they would show up as
-// staff leave.)
-//
-// NOTE (verified 2026-12-03): the Firebase service-account key's Admin SDK
-// calls are rejected with 7 PERMISSION_DENIED — the service account has no
-// Firestore or FCM IAM permission on this project — so the Admin SDK is NOT
-// used for any Firestore read/write here. The REST API is used instead:
-// the project's Firestore rules allow unauthenticated reads and writes
-// (verified live: REST create/PATCH/DELETE all returned 200). That also
-// means anyone who knows the REST endpoint could write directly, so the
-// phone check in POST /set-dob is the only gate on dob writes; the project
-// owner should tighten the Firestore rules and/or grant the service
-// account a Firestore role. FCM pushes still go through the Admin SDK and
-// will fail until the service account is granted the FCM permission.
+// The Firebase apiKey below is public web config (same as in the apps); it
+// identifies the project, it is not a secret and grants no data access by
+// itself -- Auth + Firestore rules decide access. FIREBASE_API_KEY env wins.
 
 "use strict";
 
@@ -56,7 +38,6 @@ const path = require("path");
 const crypto = require("crypto");
 
 const PORT = parseInt(process.env.PORT || "3000", 10);
-const POLL_MINUTES = parseFloat(process.env.POLL_MINUTES || "15") || 15;
 const SERVICE_ACCOUNT_PATH = process.env.FIREBASE_SERVICE_ACCOUNT_PATH ||
   path.join(__dirname, "service-account.json");
 
@@ -64,10 +45,9 @@ const PROJECT = "college-attendance-syste-62e89";
 const FIRESTORE_BASE =
   "https://firestore.googleapis.com/v1/projects/" + PROJECT +
   "/databases/(default)/documents";
+const FIREBASE_API_KEY = process.env.FIREBASE_API_KEY || "AIzaSyBquQHabdQyG-rytLwx6vZLhv1ZWd2o2hU";
 
 const TOKENS_FILE = path.join(__dirname, "tokens.json");
-const SEEN_FILE = path.join(__dirname, "seen.json");
-const LEAVE_FILE = path.join(__dirname, "leave-requests.json");
 
 // ---------------------------------------------------------------------------
 // Mode: live (FCM) or dry-run (log only)
@@ -89,7 +69,7 @@ if (fs.existsSync(SERVICE_ACCOUNT_PATH)) {
   }
 } else {
   console.log("[server] Dry-run mode — no service-account.json found at " + SERVICE_ACCOUNT_PATH);
-  console.log("[server] Polls will run and pushes will be LOGGED, not sent.");
+  console.log("[server] Poller/FCM disabled (no server Firebase identity); teacher leaves use teacher login.");
 }
 
 // ---------------------------------------------------------------------------
@@ -106,14 +86,10 @@ function writeJson(file, data) {
   fs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n", "utf8");
 }
 
-// state: { seenIds: [docId, ...], lastPct: { studentId: pct } }
-let state = readJson(SEEN_FILE, { seenIds: [], lastPct: {} });
-if (!Array.isArray(state.seenIds)) state.seenIds = [];
-if (!state.lastPct || typeof state.lastPct !== "object") state.lastPct = {};
-let attendanceRecordsSeen = 0;
+let attendanceRecordsSeen = 0; // poller disabled; kept for /health shape
 
 // ---------------------------------------------------------------------------
-// Firestore REST helpers (public reads)
+// Firestore REST helpers (ALWAYS with a logged-in user's Bearer token)
 // ---------------------------------------------------------------------------
 function fieldValue(v) {
   if (!v || typeof v !== "object") return null;
@@ -131,13 +107,17 @@ function docToObject(doc) {
   return out;
 }
 
-async function fetchCollection(name) {
+function authHeaders(idToken, extra) {
+  return Object.assign({ Authorization: "Bearer " + idToken }, extra || {});
+}
+
+async function fetchCollection(name, idToken) {
   const all = [];
   let pageToken = "";
   do {
     let url = FIRESTORE_BASE + "/" + name + "?pageSize=300";
     if (pageToken) url += "&pageToken=" + encodeURIComponent(pageToken);
-    const res = await fetch(url);
+    const res = await fetch(url, { headers: authHeaders(idToken) });
     if (!res.ok) throw new Error("Firestore read failed for " + name + ": HTTP " + res.status);
     const data = await res.json();
     for (const doc of data.documents || []) all.push(docToObject(doc));
@@ -147,7 +127,7 @@ async function fetchCollection(name) {
 }
 
 // ---------------------------------------------------------------------------
-// Firestore REST helpers (writes — see header note on why REST, not Admin SDK)
+// Firestore REST helpers (writes, teacher Bearer token)
 // ---------------------------------------------------------------------------
 function toFirestoreFields(obj) {
   const fields = {};
@@ -159,32 +139,21 @@ function toFirestoreFields(obj) {
   return fields;
 }
 
-async function restCreateDoc(collection, obj) {
-  const res = await fetch(FIRESTORE_BASE + "/" + collection, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ fields: toFirestoreFields(obj) }),
-  });
-  if (!res.ok) throw new Error("Firestore create failed for " + collection + ": HTTP " + res.status + " " + (await res.text()).slice(0, 200));
-  const data = await res.json();
-  return data.name.split("/").pop();
-}
-
-async function restPatchDoc(collection, id, obj) {
+async function restPatchDoc(collection, id, obj, idToken) {
   const mask = Object.keys(obj).map((k) => "updateMask.fieldPaths=" + encodeURIComponent(k)).join("&");
   const res = await fetch(
     FIRESTORE_BASE + "/" + collection + "/" + encodeURIComponent(id) + "?" + mask,
     {
       method: "PATCH",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders(idToken, { "Content-Type": "application/json" }),
       body: JSON.stringify({ fields: toFirestoreFields(obj) }),
     }
   );
   if (!res.ok) throw new Error("Firestore update failed for " + collection + "/" + id + ": HTTP " + res.status + " " + (await res.text()).slice(0, 200));
 }
 
-async function restGetDoc(collection, id) {
-  const res = await fetch(FIRESTORE_BASE + "/" + collection + "/" + encodeURIComponent(id));
+async function restGetDoc(collection, id, idToken) {
+  const res = await fetch(FIRESTORE_BASE + "/" + collection + "/" + encodeURIComponent(id), { headers: authHeaders(idToken) });
   if (res.status === 404) return null;
   if (!res.ok) throw new Error("Firestore read failed for " + collection + "/" + id + ": HTTP " + res.status);
   return docToObject(await res.json());
@@ -192,12 +161,6 @@ async function restGetDoc(collection, id) {
 
 function normReg(v) {
   return String(v == null ? "" : v).replace(/[^0-9]/g, "");
-}
-
-// Last 10 digits of a phone number, so +91, spaces and dashes all match.
-function normPhone(v) {
-  const digits = String(v == null ? "" : v).replace(/[^0-9]/g, "");
-  return digits.slice(-10);
 }
 
 // Seconds-since-epoch for a Firestore Timestamp / Date / string, for sorting.
@@ -217,16 +180,6 @@ function escapeHtml(v) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
-}
-
-// Find a student doc by Register Number via the REST API (public read).
-// Returns { id, data } or null.
-async function findStudentByRegNo(regNo) {
-  const wanted = normReg(regNo);
-  if (!wanted) return null;
-  const students = await fetchCollection("students");
-  const student = students.find((s) => normReg(s.regNo) === wanted);
-  return student ? { id: student.id, data: student } : null;
 }
 
 function statusClass(status) {
@@ -259,90 +212,14 @@ function computeStats(records) {
 }
 
 // ---------------------------------------------------------------------------
-// Push sending (live) / logging (dry-run)
+// Poller / FCM pushes: DISABLED (Phase 2 security, 2026-12-17)
+// The server has no Firebase identity of its own and the service account
+// has no Firestore/FCM IAM permission, so polling would require
+// unauthenticated Firestore reads. Log once, skip, keep /health OK.
+// Re-enable only with a properly permissioned service account.
 // ---------------------------------------------------------------------------
-async function sendPush(token, title, body) {
-  if (mode === "live" && admin) {
-    try {
-      await admin.messaging().send({ token, notification: { title, body } });
-      console.log("[push] SENT to " + token.slice(0, 12) + "... : " + title + " — " + body);
-      return true;
-    } catch (err) {
-      console.error("[push] FAILED for token " + token.slice(0, 12) + "... :", err.message);
-      return false;
-    }
-  }
-  console.log("[DRY-RUN] Would send push to token " + token.slice(0, 12) + "... : " + title + " — " + body);
-  return true;
-}
-
-async function notifyStudent(student, record, newPct, tokens) {
-  const token = tokens[student.regNo] || tokens[normReg(student.regNo)];
-  if (!token) {
-    console.log("[notify] No registered token for " + student.name +
-      " (regNo " + student.regNo + ") — skipping push.");
-    return;
-  }
-  const status = statusClass(record.status);
-  const label = status === "present" ? "Present" : status === "late" ? "Late" : "Absent";
-  await sendPush(
-    token,
-    "Attendance marked",
-    label + " — " + (record.subject || "Class") + ", " + (record.date || "today")
-  );
-  // Low-attendance alert: only on crossing from >=75% (or first sight) to below 75%.
-  const prev = state.lastPct[student.id];
-  if (newPct !== null && newPct < 75 && (prev === undefined || prev >= 75)) {
-    await sendPush(
-      token,
-      "Attendance low",
-      "Your attendance is now " + newPct + "% — below the 75% minimum. Attend regularly."
-    );
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Poller: detect new attendance records and notify
-// ---------------------------------------------------------------------------
-async function pollOnce() {
-  try {
-    // Read attendance FIRST: if nothing is new, skip the students fetch
-    // entirely. The old code fetched all 282 students on every poll
-    // even when nothing had changed (v1.13 read fix).
-    const attendance = await fetchCollection("attendance");
-    attendanceRecordsSeen = attendance.length;
-    const seen = new Set(state.seenIds);
-    const fresh = attendance.filter((r) => !seen.has(r.id));
-    if (fresh.length === 0) {
-      console.log("[poll] " + attendance.length + " attendance records, 0 new. Nothing to send.");
-      return;
-    }
-    console.log("[poll] " + attendance.length + " attendance records, " + fresh.length + " new.");
-    const students = await fetchCollection("students");
-    const byId = {};
-    for (const s of students) byId[s.id] = s;
-
-    const tokens = readJson(TOKENS_FILE, {});
-    for (const record of fresh) {
-      seen.add(record.id);
-      const student = byId[record.studentId] ||
-        students.find((s) =>
-          normReg(s.roll) === normReg(record.roll) &&
-          String(s.name || "").toLowerCase() === String(record.name || "").toLowerCase());
-      if (!student) {
-        console.log("[poll] New record " + record.id + " has no matching student — skipped.");
-        continue;
-      }
-      const mine = attendance.filter((r) => r.studentId === student.id);
-      const stats = computeStats(mine);
-      await notifyStudent(student, record, stats.percentage, tokens);
-      state.lastPct[student.id] = stats.percentage;
-    }
-    state.seenIds = Array.from(seen);
-    writeJson(SEEN_FILE, state);
-  } catch (err) {
-    console.error("[poll] Failed:", err.message);
-  }
+function pollOnce() {
+  console.log("[poll] Disabled: server has no Firebase identity (FCM IAM not granted); skipping Firestore polling. Teacher leaves still work with teacher login.");
 }
 
 // ---------------------------------------------------------------------------
@@ -353,23 +230,23 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true })); // teacher-page Accept/Reject forms
 
 // ---------------------------------------------------------------------------
-// Teacher-page login (security fix 2026-12-17)
-// /teacher/leaves used to have NO login — anyone with the URL could see
-// student leaves and Accept/Reject them. Now teachers log in with the same
-// username/password as the Madha app (checked against the Firestore `users`
-// collection). The session is an HMAC-signed cookie; the secret is random
-// per server boot, so a redeploy/restart simply asks teachers to log in
-// again. This only gates who can see and decide requests — it does not
-// change any leave/student data.
+// Teacher-page login — real Firebase Authentication (Phase 2, 2026-12-17)
+// Same accounts as the Madha app: <username>@madha.local ("admin" is an
+// alias for "adminmasc"), role from userProfiles/{uid}. No plain passwords
+// are read anywhere. The cookie is an HMAC-signed random session id only;
+// the teacher's ID + refresh tokens stay in server memory (teacherSessions)
+// and are refreshed via the securetoken API when the ID token expires.
+// A restart/redeploy clears sessions, so teachers simply log in again.
 // ---------------------------------------------------------------------------
 const SESSION_SECRET = crypto.randomBytes(32);
 const SESSION_COOKIE = "teacher_session";
 const SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000; // 12 hours
 const TEACHER_ROLES = ["admin", "hod", "staff", "cr", "incharge"];
+const teacherSessions = new Map(); // sid -> {username, role, uid, idToken, refreshToken, tokenExpiresAt}
 
-function makeSessionToken(username, role) {
+function makeSessionToken(sid) {
   const payload = Buffer.from(JSON.stringify({
-    u: username, r: role, exp: Date.now() + SESSION_MAX_AGE_MS,
+    sid, exp: Date.now() + SESSION_MAX_AGE_MS,
   })).toString("base64url");
   const sig = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("hex");
   return payload + "." + sig;
@@ -387,23 +264,77 @@ function verifySessionToken(token) {
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
   try {
     const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
-    if (!data.u || !data.exp || Date.now() > data.exp) return null;
-    return { username: data.u, role: data.r || "" };
+    if (!data.sid || !data.exp || Date.now() > data.exp) return null;
+    return data.sid;
   } catch (_) {
     return null;
   }
 }
 
-function getTeacherSession(req) {
+function sessionIdFromRequest(req) {
   const header = req.headers.cookie || "";
   for (const part of header.split(";")) {
     const eq = part.indexOf("=");
     if (eq === -1) continue;
     if (part.slice(0, eq).trim() === SESSION_COOKIE) {
-      return verifySessionToken(decodeURIComponent(part.slice(eq + 1).trim()));
+      try { return verifySessionToken(decodeURIComponent(part.slice(eq + 1).trim())); }
+      catch (_) { return null; }
     }
   }
   return null;
+}
+
+function getTeacherSession(req) {
+  const sid = sessionIdFromRequest(req);
+  if (!sid) return null;
+  const sess = teacherSessions.get(sid);
+  return sess ? Object.assign({ sid }, sess) : null;
+}
+
+function sessionCookie(req, value, maxAgeSeconds) {
+  const https = req.secure || String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim() === "https";
+  return SESSION_COOKIE + "=" + value + "; HttpOnly; Path=/; SameSite=Lax; Max-Age=" + maxAgeSeconds + (https ? "; Secure" : "");
+}
+
+// Return a valid ID token for the session, refreshing it if it is expired
+// (or within a minute of expiring). Null if the refresh fails (log in again).
+async function freshIdToken(session) {
+  const sess = teacherSessions.get(session.sid);
+  if (!sess) return null;
+  if (Date.now() < sess.tokenExpiresAt - 60 * 1000) return sess.idToken;
+  try {
+    const res = await fetch("https://securetoken.googleapis.com/v1/token?key=" + encodeURIComponent(FIREBASE_API_KEY), {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: sess.refreshToken }),
+    });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    sess.idToken = data.id_token;
+    if (data.refresh_token) sess.refreshToken = data.refresh_token;
+    sess.tokenExpiresAt = Date.now() + (parseInt(data.expires_in, 10) || 3600) * 1000;
+    return sess.idToken;
+  } catch (err) {
+    console.error("[auth] Token refresh failed:", err.message);
+    teacherSessions.delete(session.sid);
+    return null;
+  }
+}
+
+// Verify a Firebase ID token sent by a client; returns {uid, email} or null.
+async function verifyFirebaseIdToken(idToken) {
+  if (!idToken) return null;
+  try {
+    const res = await fetch("https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=" + encodeURIComponent(FIREBASE_API_KEY), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ idToken }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const u = (data.users || [])[0];
+    return u ? { uid: u.localId, email: String(u.email || "").toLowerCase() } : null;
+  } catch (_) { return null; }
 }
 
 function teacherLoginPage(error) {
@@ -432,22 +363,41 @@ function teacherLoginPage(error) {
 
 app.post("/teacher/login", async (req, res) => {
   try {
-    const username = String((req.body && req.body.username) || "").trim();
+    let username = String((req.body && req.body.username) || "").trim().toLowerCase();
+    if (username === "admin") username = "adminmasc";
     const password = String((req.body && req.body.password) || "").trim();
     if (!username || !password) {
       return res.status(400).send(teacherLoginPage("Username + password rendu venum."));
     }
-    const users = await fetchCollection("users");
-    const user = users.find((u) =>
-      u.username === username &&
-      u.password === password &&
-      TEACHER_ROLES.includes(String(u.role || "").toLowerCase()));
-    if (!user) {
+    if (!/^[a-z0-9._-]+$/.test(username)) {
       return res.status(401).send(teacherLoginPage("Wrong username or password."));
     }
-    const token = makeSessionToken(user.username, user.role);
-    res.setHeader("Set-Cookie", SESSION_COOKIE + "=" + encodeURIComponent(token) +
-      "; HttpOnly; Path=/; SameSite=Lax; Max-Age=" + Math.floor(SESSION_MAX_AGE_MS / 1000));
+    const authRes = await fetch("https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=" + encodeURIComponent(FIREBASE_API_KEY), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: username + "@madha.local", password, returnSecureToken: true }),
+    });
+    if (!authRes.ok) {
+      // Wrong password / unknown user / disabled: same plain message, no detail leak.
+      if (authRes.status === 400) return res.status(401).send(teacherLoginPage("Wrong username or password."));
+      throw new Error("Auth HTTP " + authRes.status);
+    }
+    const auth = await authRes.json();
+    const profile = await restGetDoc("userProfiles", auth.localId, auth.idToken);
+    const role = String((profile && profile.role) || "").toLowerCase();
+    if (!profile || !TEACHER_ROLES.includes(role)) {
+      return res.status(403).send(teacherLoginPage("Indha login ku teacher access illa. Admin kitta sollunga."));
+    }
+    const sid = crypto.randomBytes(32).toString("base64url");
+    teacherSessions.set(sid, {
+      username: profile.username || username,
+      role,
+      uid: auth.localId,
+      idToken: auth.idToken,
+      refreshToken: auth.refreshToken,
+      tokenExpiresAt: Date.now() + (parseInt(auth.expiresIn, 10) || 3600) * 1000,
+    });
+    res.setHeader("Set-Cookie", sessionCookie(req, encodeURIComponent(makeSessionToken(sid)), Math.floor(SESSION_MAX_AGE_MS / 1000)));
     return res.redirect(303, "/teacher/leaves");
   } catch (err) {
     console.error("[teacher/login] Failed:", err.message);
@@ -456,7 +406,9 @@ app.post("/teacher/login", async (req, res) => {
 });
 
 app.post("/teacher/logout", (req, res) => {
-  res.setHeader("Set-Cookie", SESSION_COOKIE + "=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0");
+  const sid = sessionIdFromRequest(req);
+  if (sid) teacherSessions.delete(sid); // tokens gone from server memory too
+  res.setHeader("Set-Cookie", sessionCookie(req, "", 0));
   return res.redirect(303, "/teacher/leaves");
 });
 
@@ -497,26 +449,40 @@ app.get("/icon-512.png", (req, res) => {
   res.type("png").send(Buffer.from(ICON_512, "base64"));
 });
 
-app.post("/register-token", (req, res) => {
+// Requires the student's own Firebase ID token (Authorization: Bearer ...);
+// the token's email must be <regNo>@student.madha.local, so nobody can
+// register (or overwrite) another student's push token.
+app.post("/register-token", async (req, res) => {
   const regNo = normReg(req.body && req.body.regNo);
   const fcmToken = String((req.body && req.body.fcmToken) || "").trim();
   if (!regNo) return res.status(400).json({ ok: false, error: "regNo is required" });
-  if (!fcmToken) return res.status(400).json({ ok: false, error: "fcmToken is required" });
+  if (!fcmToken || fcmToken.length > 4096) return res.status(400).json({ ok: false, error: "valid fcmToken is required" });
+  const bearer = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "");
+  const user = await verifyFirebaseIdToken(bearer);
+  if (!user) return res.status(401).json({ ok: false, error: "Login required" });
+  if (user.email !== regNo + "@student.madha.local") {
+    return res.status(403).json({ ok: false, error: "Token does not belong to this Register Number" });
+  }
   const tokens = readJson(TOKENS_FILE, {});
   tokens[regNo] = fcmToken; // one token per regNo; re-register replaces it
   writeJson(TOKENS_FILE, tokens);
   res.json({ ok: true, regNo, mode });
 });
 
+// Teacher login required: this returns a student's record + attendance,
+// so it must never be public. Reads run with the teacher's Bearer token.
 app.get("/attendance/:regNo", async (req, res) => {
+  const session = getTeacherSession(req);
+  const idToken = session ? await freshIdToken(session) : null;
+  if (!idToken) return res.status(401).json({ ok: false, error: "Teacher login required" });
   try {
     const wanted = normReg(req.params.regNo);
-    const students = await fetchCollection("students");
+    const students = await fetchCollection("students", idToken);
     const student = students.find((s) => normReg(s.regNo) === wanted);
     if (!student) {
       return res.status(404).json({ ok: false, error: "No student with this Register Number" });
     }
-    const attendance = await fetchCollection("attendance");
+    const attendance = await fetchCollection("attendance", idToken);
     const mine = attendance.filter((r) => {
       if (r.studentId) return r.studentId === student.id;
       return normReg(r.roll) === normReg(student.roll) &&
@@ -544,110 +510,16 @@ app.get("/attendance/:regNo", async (req, res) => {
   }
 });
 
-// POST /set-dob { regNo, phone, dob }
-// Sets the student's date of birth (DDMM or DDMMYYYY, digits only) — but
-// ONLY after the supplied phone matches the phone saved in that student's
-// MASC record (compared as last 10 digits, so +91 / spaces match).
-// A dob is never accepted for a regNo whose phone was not verified.
-app.post("/set-dob", async (req, res) => {
-  try {
-    const regNo = normReg(req.body && req.body.regNo);
-    const phone = String((req.body && req.body.phone) || "").trim();
-    const dob = String((req.body && req.body.dob) || "").trim();
-    if (!regNo) return res.status(400).json({ ok: false, error: "regNo is required" });
-    if (!phone) return res.status(400).json({ ok: false, error: "phone is required" });
-    if (!/^\d{4}$/.test(dob) && !/^\d{8}$/.test(dob)) {
-      return res.status(400).json({ ok: false, error: "dob must be 4 digits (DDMM) or 8 digits (DDMMYYYY), digits only" });
-    }
-    const student = await findStudentByRegNo(regNo);
-    if (!student) {
-      return res.status(400).json({ ok: false, error: "No student with this Register Number" });
-    }
-    const savedPhone = normPhone(student.data.phone);
-    if (!savedPhone || normPhone(phone) !== savedPhone) {
-      return res.status(400).json({ ok: false, error: "Phone number does not match the number saved for this Register Number" });
-    }
-    await restPatchDoc("students", student.id, { dob });
-    res.json({ ok: true });
-  } catch (err) {
-    console.error("[set-dob] Failed:", err.message);
-    res.status(500).json({ ok: false, error: err.message });
-  }
+// Legacy unauthenticated writes, DISABLED (Phase 2, 2026-12-17).
+// Verified the current student app never calls this server: students apply
+// leave in Firestore directly under their own Auth login, and DOB is set by
+// staff in the Madha app. Keeping phone-gated / open write routes would be
+// a hole once rules are locked, so both answer 410 Gone and write nothing.
+app.post("/set-dob", (req, res) => {
+  res.status(410).json({ ok: false, error: "Disabled: date of birth is set by staff in the Madha app." });
 });
-
-app.post("/leave", async (req, res) => {
-  const regNo = normReg(req.body && req.body.regNo);
-  // The v1.9.3 app sends dates as {from, to}; older callers use
-  // {fromDate, toDate}. Accept both; the Firestore doc always gets
-  // fromDate and toDate filled in.
-  const fromDate = String((req.body && (req.body.fromDate || req.body.from)) || "").trim();
-  const toDate = String((req.body && (req.body.toDate || req.body.to)) || "").trim();
-  const reason = String((req.body && req.body.reason) || "").trim();
-  if (!regNo) return res.status(400).json({ ok: false, error: "regNo is required" });
-  if (!fromDate || !toDate) {
-    return res.status(400).json({ ok: false, error: "fromDate and toDate are required" });
-  }
-  // 1) Existing behaviour, unchanged: append to the local JSON file.
-  const list = readJson(LEAVE_FILE, []);
-  list.push({ regNo, fromDate, toDate, reason, status: "pending", createdAt: new Date().toISOString() });
-  writeJson(LEAVE_FILE, list);
-
-  // 2) NEW: also write to Firestore `studentLeaveRequests` (REST API) —
-  // the SAME collection the Madha app and the Student-Attendance-Check
-  // app use, with the same field shape, so the teacher page, the Madha
-  // Student Leave page and the student app all see the same leave and
-  // the same decision. (Do NOT write to `leaveRequests` — that is the
-  // Madha app's staff-leave list.)
-  // Resolve student details from the MASC record when possible; unknown
-  // regNos are still stored, with studentName "Unknown".
-  let firestoreId = null;
-  try {
-    let studentName = "Unknown";
-    let studentId = "";
-    let roll = "";
-    let department = "";
-    let year = "";
-    let section = "";
-    try {
-      const student = await findStudentByRegNo(regNo);
-      if (student) {
-        studentId = student.id;
-        studentName = student.data.name || "Unknown";
-        roll = student.data.roll == null ? "" : String(student.data.roll);
-        department = student.data.department || "";
-        year = student.data.year == null ? "" : String(student.data.year);
-        section = student.data.section || "";
-      }
-    } catch (lookupErr) {
-      console.error("[leave] Student lookup failed:", lookupErr.message);
-    }
-    firestoreId = await restCreateDoc("studentLeaveRequests", {
-      studentId,
-      studentName,
-      roll,
-      department,
-      year,
-      section,
-      date: fromDate,
-      fromDate,
-      toDate,
-      reason,
-      status: "Pending",
-      decidedBy: "",
-      decidedAt: "",
-      submittedBy: regNo,
-      createdAt: new Date(),
-    });
-  } catch (err) {
-    console.error("[leave] Firestore write failed:", err.message);
-    return res.status(500).json({ ok: false, error: "Leave recorded locally but Firestore write failed: " + err.message });
-  }
-  res.json({
-    ok: true,
-    message: "Leave request recorded. It shows on the teacher page (/teacher/leaves), in the Madha app Student Leave page, and back in the student app once decided.",
-    id: firestoreId,
-    firestoreId,
-  });
+app.post("/leave", (req, res) => {
+  res.status(410).json({ ok: false, error: "Disabled: apply leave in the student app (it writes Firestore directly with your login)." });
 });
 
 // GET /teacher/leaves — simple server-rendered page for teachers to review
@@ -658,14 +530,15 @@ app.post("/leave", async (req, res) => {
 // `roll`. Dates come from fromDate/toDate, falling back to `date` for
 // single-day leaves applied in the Madha app. Status is compared
 // case-insensitively because the apps store "Pending"/"Accepted"/"Rejected".
-// Login required (2026-12-17 security fix): teachers sign in with their
-// Madha app username/password (POST /teacher/login); without a valid
+// Firebase Auth teacher login required (POST /teacher/login); reads use the
+// teacher Bearer token; without a valid
 // session this route shows the login page instead of the requests.
 app.get("/teacher/leaves", async (req, res) => {
   const session = getTeacherSession(req);
-  if (!session) return res.send(teacherLoginPage(""));
+  const idToken = session ? await freshIdToken(session) : null;
+  if (!idToken) return res.send(teacherLoginPage(""));
   try {
-    const leaves = await fetchCollection("studentLeaveRequests");
+    const leaves = await fetchCollection("studentLeaveRequests", idToken);
     leaves.sort((a, b) => createdAtSeconds(b.createdAt) - createdAtSeconds(a.createdAt));
     const rows = leaves.map((l) => {
       const status = String(l.status || "Pending");
@@ -723,11 +596,12 @@ app.get("/teacher/leaves", async (req, res) => {
 // in the Madha Student Leave page and back in the student app.
 // Form posts from the teacher page are redirected back to /teacher/leaves;
 // JSON callers get { ok: true }.
-// Login required (2026-12-17 security fix): without a valid teacher
+// Firebase Auth teacher login required; write uses the teacher Bearer token. Without a valid teacher
 // session nothing is decided. decidedBy records the logged-in username.
 app.post("/leave/:id/decision", async (req, res) => {
   const session = getTeacherSession(req);
-  if (!session) {
+  const idToken = session ? await freshIdToken(session) : null;
+  if (!idToken) {
     if (req.is("application/x-www-form-urlencoded") || req.is("multipart/form-data")) {
       return res.redirect(303, "/teacher/leaves");
     }
@@ -738,7 +612,7 @@ app.post("/leave/:id/decision", async (req, res) => {
     if (status !== "accepted" && status !== "rejected") {
       return res.status(400).json({ ok: false, error: "status must be \"accepted\" or \"rejected\"" });
     }
-    const existing = await restGetDoc("studentLeaveRequests", req.params.id);
+    const existing = await restGetDoc("studentLeaveRequests", req.params.id, idToken);
     if (!existing) {
       return res.status(400).json({ ok: false, error: "Unknown leave request id" });
     }
@@ -746,7 +620,7 @@ app.post("/leave/:id/decision", async (req, res) => {
       status: status === "accepted" ? "Accepted" : "Rejected",
       decidedBy: session.username,
       decidedAt: new Date(),
-    });
+    }, idToken);
     if (req.is("application/x-www-form-urlencoded") || req.is("multipart/form-data")) {
       return res.redirect(303, "/teacher/leaves");
     }
@@ -758,11 +632,9 @@ app.post("/leave/:id/decision", async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// Start: poll once at startup, then every POLL_MINUTES
+// Start (poller disabled — see above; pollOnce only logs that once)
 // ---------------------------------------------------------------------------
 app.listen(PORT, () => {
   console.log("[server] Attendance server listening on port " + PORT + " (mode: " + mode + ")");
-  console.log("[server] Polling Firestore every " + POLL_MINUTES + " minute(s).");
   pollOnce();
-  setInterval(pollOnce, POLL_MINUTES * 60 * 1000);
 });
